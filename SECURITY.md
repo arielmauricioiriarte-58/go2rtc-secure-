@@ -59,15 +59,40 @@ This fork applies security hardening on top of the original [AlexxIT/go2rtc](htt
 
 **Vulnerabilities mitigated:** Issue #1878, ZDI-26-561 — Remote Code Execution via `exec:` stream injection.
 
+**Scope note — what was already protected:** go2rtc already rejects `exec:` for streams created
+at runtime. The `exec` module calls `streams.MarkInsecure("exec")`, and `streams.Validate()`
+refuses insecure schemes for every source that arrives through `PUT`/`PATCH`/`POST /api/streams`,
+`/api/webrtc`, `/api/frame.jpeg`, `/api/stream.*` and `streams.GetOrPatch()`. The gap this patch
+closes is `/api/config`: it writes the YAML file directly, and a source stored there is loaded at
+startup by `NewStream()`, which never calls `Validate()`.
+
+**Known limitation:** the check is a case-insensitive substring match on the raw and merged YAML.
+It will also reject a config that merely *mentions* `exec:` in a comment or an unrelated value,
+so if you hit a false positive, remove the `exec` module instead of relying on this filter.
+
 ---
 
 ### 4. Restrictive file permissions on config writes
 
 **File:** `internal/api/config.go`
 
-**Change:** `os.WriteFile` permissions changed from `0644` (world-readable) to `0600` (owner read/write only).
+**Change:** Config writes now use `0600` (owner read/write only) instead of `0644`
+(world-readable), and both write paths `chmod` the file afterwards.
 
-**Why:** The config file `go2rtc.yaml` stores camera credentials, API passwords, and tokens in plaintext. Writing it with `0644` allowed any other user on the system to read it. `0600` ensures only the user running go2rtc can access the file.
+**Files:** `internal/api/config.go` (`POST`/`PATCH /api/config`) and `internal/app/config.go`
+(`PatchConfig`, used by `PUT`/`DELETE /api/streams`).
+
+**Why:** The config file `go2rtc.yaml` stores camera credentials, API passwords, and tokens in
+plaintext. Writing it with `0644` allowed any other user on the system to read it.
+
+**Why the `chmod` matters:** `os.WriteFile` applies its permission argument only when it
+*creates* the file. On an existing `go2rtc.yaml` the mode is left untouched, so changing `0644`
+to `0600` alone would not have fixed an already world-readable file. Calling `os.Chmod` after
+the write enforces `0600` every time.
+
+**Also fixed:** `internal/app/config.go` still wrote with `0644`. Since `PUT /api/streams` and
+`DELETE /api/streams` go through `PatchConfig`, that path would have silently restored the
+permissive mode after the `/api/config` fix.
 
 **Vulnerabilities mitigated:** Local privilege escalation / credential theft by other local users.
 
@@ -130,11 +155,16 @@ api:
   listen: "127.0.0.1:1984"
   username: admin
   password: <strong-password>
+  # Keep this false if you use the Home Assistant integration, which sends no
+  # credentials. Loopback is already unreachable from the network.
   local_auth: true
   allow_paths:
     - /api
     - /api/streams
     - /api/webrtc
+    - /api/ws
+    - /api/schemes
+    - /api/preload
     - /api/frame.jpeg
 
 app:
@@ -144,6 +174,10 @@ app:
     - webrtc
     - mjpeg
 ```
+
+> **Note:** `local_auth: true` and a restrictive `allow_paths` are the most secure settings, but
+> both break the official Home Assistant integration. See the ecosystem section below before
+> copying this block into a Home Assistant deployment.
 
 ### Key rules
 
@@ -158,6 +192,47 @@ app:
 Hardening the defaults can break integrations that talk to the go2rtc HTTP API. This section
 documents the known interactions so you can plan a migration instead of discovering breakage
 in production.
+
+### Home Assistant: `home-assistant-libs/python-go2rtc-client`
+
+This is the official client library used by the Home Assistant `go2rtc` integration, which makes
+it the most important consumer to check. Verified against `main`.
+
+**Endpoints it uses:** `GET /api`, `GET|PUT /api/streams`, `GET /api/schemes`,
+`GET|PUT|DELETE /api/preload`, `POST /api/webrtc`, `GET /api/frame.jpeg`, and the WebSocket
+`/api/ws`. It never calls `/api/config`.
+
+| Change in this fork | Impact |
+| --- | --- |
+| Secrets masked on `GET /api/config` | **None** — endpoint not used |
+| `exec:` rejected on API writes | **None** — `Validate()` already rejects it upstream, and the client only adds real sources |
+| Default bind `127.0.0.1:1984` | **Compatible** when Home Assistant and go2rtc share the host, which is the normal add-on case |
+| `api.local_auth: true` | **Breaks the integration** — the client sends no credentials |
+| `api.allow_paths` restriction | **Breaks the integration** unless `/api/ws`, `/api/schemes` and `/api/preload` are allowed |
+
+**Authentication:** neither `_BaseClient.request()` nor `Go2RtcWsClient.connect()` sets an
+`Authorization` header, and the constructor only takes a server URL. With `local_auth: true`
+every request returns `401`, including the WebSocket upgrade, and the integration fails to set
+up.
+
+Workarounds:
+
+1. Keep `local_auth: false` and rely on the `127.0.0.1` bind. This is the recommended setup when
+   Home Assistant and go2rtc run on the same machine: loopback traffic is not reachable from the
+   network, so no credentials are needed for it.
+2. Put the credentials in the URL: `http://user:pass@127.0.0.1:1984`. aiohttp sends Basic auth
+   from the URL userinfo for both HTTP and WebSocket requests. Be aware that the URL, including
+   the password, then lives in the Home Assistant configuration and may appear in its logs.
+3. Front go2rtc with a reverse proxy that adds the `Authorization` header.
+
+If you set `username`/`password` but leave `local_auth: false`, loopback requests bypass
+authentication, so the integration keeps working while remote requests must authenticate. That
+combination is the best fit for a Home Assistant deployment.
+
+**`allow_paths`:** if you restrict paths, include `/api`, `/api/streams`, `/api/schemes`,
+`/api/preload`, `/api/webrtc`, `/api/frame.jpeg` and `/api/ws`. Omitting `/api/ws` in particular
+breaks live view while leaving the rest of the integration looking healthy, which is a confusing
+failure mode. `go2rtc.yaml.example` in this repository lists all of them.
 
 ### Prometheus: `LukeHandle/go2rtc-exporter`
 

@@ -12,14 +12,24 @@ api:
   # password: changeme
 
   # Require authentication even for localhost connections.
+  # WARNING: not every client supports authentication. In particular the
+  # official Home Assistant client (python-go2rtc-client) sends no credentials,
+  # so local_auth: true will break that integration. If you use it, keep this
+  # false and rely on the localhost bind, or pass credentials in the URL
+  # (http://user:pass@127.0.0.1:1984).
   local_auth: true
 
   # Restrict allowed API paths to reduce attack surface.
   # Leave empty to allow all paths (less secure).
+  # The list below covers the Web UI, WebRTC, the stream formats and the
+  # endpoints used by the Home Assistant integration.
   allow_paths:
     - /api
     - /api/streams
     - /api/webrtc
+    - /api/ws          # WebSocket API, used by the HA integration
+    - /api/schemes     # used by the HA integration
+    - /api/preload     # used by the HA integration
     - /api/frame.jpeg
     - /api/frame.mp4
     - /api/stream.m3u8

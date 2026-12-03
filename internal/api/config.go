@@ -70,8 +70,13 @@ func configHandler(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// Write with restricted permissions (owner read/write only) to protect
-		// credentials stored in the config file.
+		// credentials stored in the config file. os.WriteFile only applies the
+		// mode when it creates the file, so chmod afterwards as well.
 		if err = os.WriteFile(app.ConfigPath, data, 0600); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if err = os.Chmod(app.ConfigPath, 0600); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}

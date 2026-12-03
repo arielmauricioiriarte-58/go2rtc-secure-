@@ -188,6 +188,26 @@ app:
 4. **Use strong, unique passwords** for the API and for any camera credentials stored in the config.
 5. **Keep go2rtc updated.** Security fixes are released in new versions.
 
+## Verification
+
+The code in this repository was built and tested with Go 1.27.4 (windows/amd64):
+
+```bash
+go build ./...                                    # OK
+go test ./internal/api/... ./internal/streams/... # OK
+```
+
+A runtime smoke test against a local instance confirmed the security behaviour:
+
+| Check | Expected | Result |
+| --- | --- | --- |
+| `GET /api/config` with `rtsp://admin:SuperSecret123@192.168.1.10/stream` in the config | credentials masked | `rtsp://***@192.168.1.10/stream` |
+| `POST /api/config` with an `exec:` stream | rejected | `403 Forbidden` |
+| `PUT /api/streams?src=exec:id` | rejected | `400 Bad Request` |
+
+`go vet ./...` reports only pre-existing style warnings in upstream packages
+(`pkg/bits`, `pkg/mqtt`, `pkg/webrtc`), none in the files changed by this fork.
+
 ## Ecosystem Compatibility Notes
 
 Hardening the defaults can break integrations that talk to the go2rtc HTTP API. This section

@@ -263,6 +263,8 @@ default on Home Assistant OS and Home Assistant Container), it:
 
 - connects over a **Unix socket** (`UnixConnector`), not TCP, so nothing is exposed on the network;
 - generates **random credentials** with `token_hex()` when none are configured;
+- writes a config with `local_auth: true`, a restricted `allow_paths` list,
+  `exec.allow_paths: [ffmpeg]`, `rtsp: 127.0.0.1:18554` and an empty `ice_servers` list;
 - only opens TCP port `11984` when `debug_ui: true`, which the official documentation warns
   should be temporary.
 
@@ -273,6 +275,121 @@ no effect on it. The default only matters when you run go2rtc yourself.
 `/api/preload`, `/api/webrtc`, `/api/frame.jpeg` and `/api/ws`. Omitting `/api/ws` in particular
 breaks live view while leaving the rest of the integration looking healthy, which is a confusing
 failure mode. `go2rtc.yaml.example` in this repository lists all of them.
+
+### Home Assistant add-on: `AlexxIT/hassio-addons` (the `go2rtc` app)
+
+The add-on is a **separate distribution channel**, and it does **not** contain this fork's
+patches. `go2rtc/config.yaml` declares `image: alexxit/go2rtc`, the add-on directory contains no
+Dockerfile, and Home Assistant therefore pulls AlexxIT's prebuilt image (currently `1.10.0`).
+Installing the add-on gives you upstream go2rtc with upstream defaults. To run this fork under
+Home Assistant you have to build your own image or run the fork standalone (see the end of this
+section).
+
+**What the add-on grants the process.** From `AlexxIT/hassio-addons/go2rtc/config.yaml`:
+
+| Setting | Effect |
+| --- | --- |
+| `host_network: true` | go2rtc binds the host's interfaces directly, not an isolated container network |
+| `ingress: true`, `ingress_port: 1984` | the sidebar panel is a reverse proxy to port 1984 |
+| `map: ["config:rw", "media", "ssl"]` | read-write access to Home Assistant's `/config`; read access to `/media` and `/ssl` |
+| `homeassistant_api: true` | a Supervisor token with access to the Home Assistant API |
+| `image: alexxit/go2rtc` | upstream binary, none of the patches in this fork |
+
+The container runs as **root** (`docker/Dockerfile` has no `USER`) and starts
+`go2rtc -config /config/go2rtc.yaml`, so `/config/go2rtc.yaml` is a file inside Home Assistant's
+own configuration directory.
+
+**The default exposure.** Upstream's API default is `listen: ":1984"` — every interface, no
+authentication. On the add-on that means the go2rtc API is reachable from the LAN at
+`http://<home-assistant>:1984` out of the box. Combined with `POST /api/config` and
+`POST /api/restart`, that is a remote code execution path:
+
+1. `POST /api/config` with `streams: {x: exec:<command>}` writes the file. Nothing validates
+   `exec:` on that path and the file is written `0644`.
+2. `POST /api/restart` re-executes the process (`syscall.Exec`), which loads the new config.
+3. Requesting that stream runs the command as root, with `/config` writable and the Supervisor
+   token in the environment.
+
+This is the ZDI-26-561 class of issue, reachable without authentication. This fork closes step 1
+by rejecting any `POST`/`PATCH /api/config` payload that contains `exec:` (`403`), masks
+credentials on `GET /api/config`, and writes the file `0600`.
+
+**Ingress and the loopback default (important).** Home Assistant Core runs with
+`network_mode: host`, so the integration can reach `http://127.0.0.1:1984`. Supervisor ingress
+cannot: for `host_network` add-ons it proxies to the hassio bridge gateway,
+`http://172.30.32.1:<ingress_port>` (`supervisor/apps/app.py` uses `app.ip_address`, which for a
+host-network app is `network.gateway`, and the hassio network is `172.30.32.0/23`). A process
+bound to `127.0.0.1` does **not** accept connections addressed to `172.30.32.1`.
+
+Consequences of this fork's `127.0.0.1:1984` default on the add-on:
+
+- the HA integration keeps working if it is configured with `go2rtc: url: http://127.0.0.1:1984`;
+- the **sidebar panel breaks** (`502`), because ingress arrives on `172.30.32.1`;
+- the API is no longer reachable from the LAN, which is the point.
+
+If you want both the sidebar panel and the loopback-style isolation, bind the hassio gateway
+instead:
+
+```yaml
+api:
+  listen: "172.30.32.1:1984"
+```
+
+That address is reachable by ingress and by Home Assistant Core, and normally not by the LAN.
+Confirm it first with `ip -4 addr show hassio` on the host; `172.30.32.1` is the default on
+standard Home Assistant OS and Supervised installations.
+
+If you must keep `:1984` on every interface, at least add authentication and restrict paths:
+
+```yaml
+api:
+  listen: ":1984"
+  username: admin
+  password: <strong-password>
+  local_auth: true
+  allow_paths:
+    - /
+    - /api
+    - /api/streams
+    - /api/ws
+    - /api/webrtc
+    - /api/frame.jpeg
+    - /api/preload
+    - /api/schemes
+```
+
+and configure the same credentials for the integration:
+
+```yaml
+go2rtc:
+  url: http://127.0.0.1:1984
+  username: admin
+  password: <strong-password>
+```
+
+Ingress does not inject credentials, so enabling authentication can make the sidebar panel ask
+for them or fail. Test it before relying on it.
+
+**To run this fork instead of the add-on.** The add-on cannot be pointed at a different image.
+Two workable options:
+
+1. **Standalone container.** Build `docker/Dockerfile` from this repository, run it with
+   `--network host` and a config that binds `127.0.0.1:1984`, then set
+   `go2rtc: url: http://127.0.0.1:1984` in `configuration.yaml`. Home Assistant Core is on the
+   host network, so it can reach loopback; the LAN cannot. You lose the sidebar panel, which is
+   expected for a hardened deployment.
+2. **Local add-on.** Fork `AlexxIT/hassio-addons`, replace `image:` with `build: true`, add a
+   `Dockerfile` that builds this repository, and install it as a local add-on. The add-on still
+   needs `host_network` for RTSP and WebRTC, so read the ingress note above.
+
+**Exposure that this fork does not change.** The RTSP server still defaults to `:8554` and the
+WebRTC server to `:8555` on every interface, because LAN clients need them. RTSP supports
+`username`/`password`, but they are unset by default, so anyone on the LAN who knows a stream
+name can watch it. Restrict those ports at the firewall if that matters to you.
+
+**Blast radius beyond go2rtc.** `map: config:rw` plus `homeassistant_api: true` means that any
+code execution inside go2rtc also yields Home Assistant's configuration directory and API. Run
+the add-on only on a trusted network, or prefer the standalone deployment above.
 
 ### Prometheus: `LukeHandle/go2rtc-exporter`
 

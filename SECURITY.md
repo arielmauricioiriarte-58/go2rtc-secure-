@@ -175,9 +175,10 @@ app:
     - mjpeg
 ```
 
-> **Note:** `local_auth: true` and a restrictive `allow_paths` are the most secure settings, but
-> both break the official Home Assistant integration. See the ecosystem section below before
-> copying this block into a Home Assistant deployment.
+> **Note:** `local_auth: true` works with the official Home Assistant integration as long as you
+> also set `username` and `password` under `go2rtc:` in Home Assistant. A restrictive
+> `allow_paths` additionally requires `/api/ws`, `/api/schemes` and `/api/preload`. See the
+> ecosystem section below before copying this block into a Home Assistant deployment.
 
 ### Key rules
 
@@ -193,41 +194,60 @@ Hardening the defaults can break integrations that talk to the go2rtc HTTP API. 
 documents the known interactions so you can plan a migration instead of discovering breakage
 in production.
 
-### Home Assistant: `home-assistant-libs/python-go2rtc-client`
+### Home Assistant: `home-assistant-libs/python-go2rtc-client` + `home-assistant/core`
 
-This is the official client library used by the Home Assistant `go2rtc` integration, which makes
-it the most important consumer to check. Verified against `main`.
+The Home Assistant `go2rtc` integration is the most important consumer of this API. Two pieces
+matter: the client library and the integration code that builds its HTTP session. Verified
+against `main` of both repositories.
 
-**Endpoints it uses:** `GET /api`, `GET|PUT /api/streams`, `GET /api/schemes`,
+**Endpoints used:** `GET /api`, `GET|PUT /api/streams`, `GET /api/schemes`,
 `GET|PUT|DELETE /api/preload`, `POST /api/webrtc`, `GET /api/frame.jpeg`, and the WebSocket
-`/api/ws`. It never calls `/api/config`.
+`/api/ws`. `/api/config` is never called.
 
 | Change in this fork | Impact |
 | --- | --- |
 | Secrets masked on `GET /api/config` | **None** — endpoint not used |
-| `exec:` rejected on API writes | **None** — `Validate()` already rejects it upstream, and the client only adds real sources |
-| Default bind `127.0.0.1:1984` | **Compatible** when Home Assistant and go2rtc share the host, which is the normal add-on case |
-| `api.local_auth: true` | **Breaks the integration** — the client sends no credentials |
+| `exec:` rejected on API writes | **None** — the integration only adds real sources (`rtsp:`, `ffmpeg:`, ...) |
+| `0600` on config writes | **No functional impact**, but relevant: the integration rewrites `streams` in the config whenever a camera changes, and that path previously reset the mode to `0644` |
+| Default bind `127.0.0.1:1984` | **No effect on the HA-managed instance** (it uses a Unix socket). For a self-hosted instance, HA must reach that host or network namespace |
+| `api.username` / `api.password` | **Supported** — see below |
+| `api.local_auth: true` | **Supported** — see below |
 | `api.allow_paths` restriction | **Breaks the integration** unless `/api/ws`, `/api/schemes` and `/api/preload` are allowed |
 
-**Authentication:** neither `_BaseClient.request()` nor `Go2RtcWsClient.connect()` sets an
-`Authorization` header, and the constructor only takes a server URL. With `local_auth: true`
-every request returns `401`, including the WebSocket upgrade, and the integration fails to set
-up.
+**Authentication works, but not inside the client library.** The library itself sends no
+credentials; `home-assistant/core` injects them at the `aiohttp.ClientSession` level:
 
-Workarounds:
+```python
+session = async_create_clientsession(
+    hass, headers={"Authorization": encode_basic_auth(username, password)}
+)
+```
 
-1. Keep `local_auth: false` and rely on the `127.0.0.1` bind. This is the recommended setup when
-   Home Assistant and go2rtc run on the same machine: loopback traffic is not reachable from the
-   network, so no credentials are needed for it.
-2. Put the credentials in the URL: `http://user:pass@127.0.0.1:1984`. aiohttp sends Basic auth
-   from the URL userinfo for both HTTP and WebSocket requests. Be aware that the URL, including
-   the password, then lives in the Home Assistant configuration and may appear in its logs.
-3. Front go2rtc with a reverse proxy that adds the `Authorization` header.
+The same session is used for HTTP and for the WebSocket upgrade, so both are authenticated. To
+use a self-hosted, authenticated go2rtc, configure the URL and the credentials in Home
+Assistant:
 
-If you set `username`/`password` but leave `local_auth: false`, loopback requests bypass
-authentication, so the integration keeps working while remote requests must authenticate. That
-combination is the best fit for a Home Assistant deployment.
+```yaml
+go2rtc:
+  url: http://127.0.0.1:1984
+  username: admin
+  password: <strong-password>
+```
+
+With that in place, `api.username` / `api.password` and `api.local_auth: true` both work. Without
+`username`/`password`, Home Assistant falls back to its shared session with no credentials, and
+every request returns `401`.
+
+**The HA-managed instance is already hardened.** When Home Assistant starts go2rtc itself (the
+default on Home Assistant OS and Home Assistant Container), it:
+
+- connects over a **Unix socket** (`UnixConnector`), not TCP, so nothing is exposed on the network;
+- generates **random credentials** with `token_hex()` when none are configured;
+- only opens TCP port `11984` when `debug_ui: true`, which the official documentation warns
+  should be temporary.
+
+Because the managed instance uses a Unix socket, changing the default `listen` in this fork has
+no effect on it. The default only matters when you run go2rtc yourself.
 
 **`allow_paths`:** if you restrict paths, include `/api`, `/api/streams`, `/api/schemes`,
 `/api/preload`, `/api/webrtc`, `/api/frame.jpeg` and `/api/ws`. Omitting `/api/ws` in particular

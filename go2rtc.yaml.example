@@ -12,11 +12,10 @@ api:
   # password: changeme
 
   # Require authentication even for localhost connections.
-  # WARNING: not every client supports authentication. In particular the
-  # official Home Assistant client (python-go2rtc-client) sends no credentials,
-  # so local_auth: true will break that integration. If you use it, keep this
-  # false and rely on the localhost bind, or pass credentials in the URL
-  # (http://user:pass@127.0.0.1:1984).
+  # If you use the Home Assistant integration, also set `username` and
+  # `password` under `go2rtc:` in Home Assistant's configuration.yaml, because
+  # the integration authenticates with those credentials. Without them it uses
+  # an unauthenticated session and will receive 401.
   local_auth: true
 
   # Restrict allowed API paths to reduce attack surface.

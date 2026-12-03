@@ -153,6 +153,59 @@ app:
 4. **Use strong, unique passwords** for the API and for any camera credentials stored in the config.
 5. **Keep go2rtc updated.** Security fixes are released in new versions.
 
+## Ecosystem Compatibility Notes
+
+Hardening the defaults can break integrations that talk to the go2rtc HTTP API. This section
+documents the known interactions so you can plan a migration instead of discovering breakage
+in production.
+
+### Prometheus: `LukeHandle/go2rtc-exporter`
+
+Verified against the exporter's `main` branch (3 commits at the time of writing). It is a small,
+recently created project — review it yourself before depending on it.
+
+**What it does:** on each Prometheus scrape it queries `GET /api` and `GET /api/streams` and
+converts the response into metrics. It never writes to the API.
+
+| Change in this fork | Impact on the exporter |
+| --- | --- |
+| Secrets masked on `GET /api/config` | **None** — the exporter does not call this endpoint |
+| `exec:` rejected on API writes | **None** — read-only client |
+| Default bind changed to `127.0.0.1:1984` | **Compatible by default** — the exporter's own default `GO2RTC_URL` is `http://127.0.0.1:1984`. **Breaks** if the exporter runs in a different container or host. |
+| API authentication enabled | **Breaks** — the exporter has no authentication support |
+
+**Why authentication breaks it:** `internal/go2rtc/client.go` builds requests without an
+`Authorization` header, and there is no credential flag or environment variable. If you set
+`api.username` / `api.password`, or `api.local_auth: true`, the exporter receives `401` and
+reports `go2rtc_up 0`.
+
+**Workarounds (pick one):**
+
+1. Keep the API bound to loopback without credentials and run the exporter on the same host.
+   This is the simplest option and keeps the API unreachable from the network.
+2. Put a reverse proxy in front of go2rtc that injects Basic authentication, and point the
+   exporter at the proxy.
+3. Run go2rtc and the exporter in the same container or network namespace.
+
+**The exporter's own exposure:** its default `LISTEN_ADDRESS` is `:9840`, which binds every
+interface, and `/metrics` has no authentication. Set `LISTEN_ADDRESS=127.0.0.1:9840` or block
+port `9840` at the firewall. Note that stream names are emitted as Prometheus labels, so
+descriptive camera names become readable metadata for anyone who can reach `/metrics`.
+
+Its NixOS module is hardened (`DynamicUser`, `ProtectSystem = "strict"`, `ProtectHome`,
+`NoNewPrivileges`), so the systemd service itself is in good shape.
+
+### Other clients
+
+- **Anything calling `POST` or `PATCH /api/config`** to add or edit streams will be rejected if
+  the payload contains an `exec:` source. Edit `go2rtc.yaml` on disk instead, or remove the
+  `exec:` entry from the payload.
+- **Web UI, WebRTC and stream consumers** (`/api/streams`, `/api/webrtc`) are unaffected by the
+  secret masking. They can still be affected by the localhost bind if they run on another host.
+- **`api.local_auth: true`** requires credentials even for connections from loopback. Any local
+  script, exporter or sidecar that relied on unauthenticated loopback access will need
+  credentials or a proxy.
+
 ## Known Security Considerations (upstream, not yet fixed)
 
 - **Issue #2298 (open):** `GET /api/config` exposes credentials in plaintext. **Fixed in this fork.**

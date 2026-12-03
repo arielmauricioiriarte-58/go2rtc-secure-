@@ -1,0 +1,44 @@
+# go2rtc secure configuration example
+# Copy this file to go2rtc.yaml and adjust for your deployment.
+# Remember: go2rtc.yaml is gitignored to avoid committing credentials.
+
+api:
+  # Bind to localhost only for maximum security.
+  # Change to ":1984" only if you need LAN access and have authentication enabled.
+  listen: "127.0.0.1:1984"
+
+  # Enable authentication when the API is reachable from other devices.
+  # username: admin
+  # password: changeme
+
+  # Require authentication even for localhost connections.
+  local_auth: true
+
+  # Restrict allowed API paths to reduce attack surface.
+  # Leave empty to allow all paths (less secure).
+  allow_paths:
+    - /api
+    - /api/streams
+    - /api/webrtc
+    - /api/frame.jpeg
+    - /api/frame.mp4
+    - /api/stream.m3u8
+    - /api/stream.mp4
+    - /api/stream.mjpeg
+
+  # CORS origin: set to your frontend domain, or empty to disable CORS.
+  # Do not use "*" in production.
+  # origin: "https://your-domain.com"
+
+app:
+  # Only enable modules you need. Disable 'exec' to prevent arbitrary command execution.
+  modules:
+    - api
+    - rtsp
+    - webrtc
+    - mjpeg
+
+streams:
+  # Example RTSP stream (credentials in config are stored in plaintext!
+  # Protect this file with filesystem permissions: chmod 600 go2rtc.yaml)
+  # hall-camera: rtsp://admin:password@192.168.1.100/cam/realmonitor?channel=1&subtype=0

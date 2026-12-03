@@ -19,46 +19,152 @@ Include the following in your report:
 - Steps to reproduce
 - Impact assessment
 
-## Security Best Practices for Deployment
+---
 
-go2rtc exposes a HTTP API and media ports that can allow unauthorized access to your cameras and network if misconfigured. Follow these recommendations:
+## Security Improvements in this Fork (`arielmauricioiriarte-58/go2rtc-secure-`)
 
-1. **Bind the API to localhost only** in production, unless you need external access:
-   ```yaml
-   api:
-     listen: "127.0.0.1:1984"
-   ```
+This fork applies security hardening on top of the original [AlexxIT/go2rtc](https://github.com/AlexxIT/go2rtc) project. Below is a detailed list of every change made, the vulnerability it addresses, and how it protects you.
 
-2. **Enable authentication** if the API is reachable from other devices:
-   ```yaml
-   api:
-     username: admin
-     password: changeme
-     local_auth: true
-   ```
+### 1. API bound to localhost by default
 
-3. **Restrict allowed API paths** to reduce attack surface:
-   ```yaml
-   api:
-     allow_paths:
-       - /api
-       - /api/streams
-       - /api/webrtc
-       - /api/frame.jpeg
-   ```
+**File:** `internal/api/api.go`
 
-4. **Disable dangerous modules** you do not use (especially `exec`):
-   ```yaml
-   app:
-     modules: [api, rtsp, webrtc, mjpeg]
-   ```
+**Change:** The default HTTP API listen address changed from `:1984` (all interfaces) to `127.0.0.1:1984` (localhost only).
 
-5. **Never expose ports 1984, 8554, or 8555 directly to the Internet.** Use a reverse proxy (Nginx, Caddy, Traefik) with TLS and authentication.
+**Why:** By default, go2rtc exposed its API on every network interface. Anyone on your LAN could reach `http://<your-ip>:1984/api/config`, read your camera credentials, and inject malicious streams. Binding to localhost prevents remote access unless you explicitly opt in.
 
-6. **Keep go2rtc updated.** Security fixes are released in new versions.
+**Vulnerabilities mitigated:** Unauthenticated API exposure on the local network.
 
-## Known Security Considerations
+---
 
-- The HTTP API (`/api/config`) can modify the configuration file. If unauthenticated and reachable from the network, an attacker can inject `exec:` streams and achieve remote code execution.
-- Camera credentials in `go2rtc.yaml` are stored in plaintext. Protect the config file with filesystem permissions (`0600`) and restrict API access.
-- By default, go2rtc listens on all interfaces (`:1984`). Change this to `127.0.0.1:1984` unless you need LAN access.
+### 2. Secrets masked in `GET /api/config`
+
+**File:** `internal/api/config.go`
+
+**Change:** The `GET /api/config` endpoint now runs the configuration file content through `creds.SecretString()` before sending it to the client. This masks camera credentials (RTSP usernames/passwords), API passwords, and other secret values with `***`.
+
+**Why:** Previously, `GET /api/config` returned the raw YAML file in plaintext, including all RTSP camera credentials and API passwords. This bypassed the credential masking already present on `/api/streams`. An unauthenticated attacker on the same network could recover all secrets by calling `/api/config` instead of `/api/streams`.
+
+**Vulnerabilities mitigated:** Issue #2298 — Credential leakage in plaintext via `/api/config`.
+
+---
+
+### 3. Block `exec:` stream sources via API
+
+**File:** `internal/api/config.go`
+
+**Change:** POST and PATCH requests to `/api/config` are now rejected if they contain an `exec:` stream definition. The check runs both on the raw input and on the merged configuration (for PATCH operations).
+
+**Why:** The `exec:` protocol allows go2rtc to run arbitrary system commands (e.g., `ffmpeg`, shell scripts). An attacker who can write to `/api/config` can inject a stream like `exec:sh -c "rm -rf /"` or `exec:touch /tmp/pwned`, achieving remote code execution as the go2rtc process user when the stream is loaded.
+
+**Vulnerabilities mitigated:** Issue #1878, ZDI-26-561 — Remote Code Execution via `exec:` stream injection.
+
+---
+
+### 4. Restrictive file permissions on config writes
+
+**File:** `internal/api/config.go`
+
+**Change:** `os.WriteFile` permissions changed from `0644` (world-readable) to `0600` (owner read/write only).
+
+**Why:** The config file `go2rtc.yaml` stores camera credentials, API passwords, and tokens in plaintext. Writing it with `0644` allowed any other user on the system to read it. `0600` ensures only the user running go2rtc can access the file.
+
+**Vulnerabilities mitigated:** Local privilege escalation / credential theft by other local users.
+
+---
+
+### 5. Stronger loopback detection for authentication bypass
+
+**File:** `internal/api/api.go`
+
+**Change:** `isLoopback()` now uses `net.ParseIP().IsLoopback()` instead of a naive string prefix check (`strings.HasPrefix(remoteAddr, "127.")`).
+
+**Why:** The old check only matched strings starting with `127.` and `[::1]`. It could miss IPv6 loopback variants or be fooled by crafted addresses. Using Go's standard `net.IsLoopback()` is the correct, robust way to detect loopback connections.
+
+**Vulnerabilities mitigated:** Authentication bypass on non-standard loopback addresses.
+
+---
+
+### 6. CORS no longer uses wildcard `*` by default
+
+**File:** `internal/api/api.go`
+
+**Change:** CORS (`Access-Control-Allow-Origin`) now requires an explicit `origin` value in the config. If `origin: "*"` is set, a warning is logged. If no origin is configured, CORS headers are not added at all.
+
+**Why:** A wildcard CORS policy (`*`) allowed any website to make cross-origin requests to the go2rtc API. Combined with CSRF (see below), this enabled drive-by attacks where a victim visiting a malicious site could have their browser send authenticated requests to go2rtc running on localhost.
+
+**Vulnerabilities mitigated:** CVE-2024-29192 — Cross-Site Request Forgery (CSRF).
+
+---
+
+### 7. XSS fixed in `www/index.html`
+
+**File:** `www/index.html`
+
+**Change:** Stream names are now sanitized with an `escapeHtml()` function before being inserted into the DOM via `innerHTML`.
+
+**Why:** The `index.html` page fetched stream names from `/api/streams` and inserted them directly into HTML using `innerHTML`. A stream named `<img src=x onerror=alert(1)>` would execute JavaScript in the browser of anyone viewing the page.
+
+**Vulnerabilities mitigated:** CVE-2024-29191 — DOM-based Cross-Site Scripting (XSS).
+
+---
+
+### 8. XSS fixed in `www/links.html`
+
+**File:** `www/links.html`
+
+**Change:** The `src` URL parameter is now sanitized (HTML-breaking characters removed) and all interpolations use `encodeURIComponent()` instead of raw string interpolation.
+
+**Why:** The `links.html` page appended the `src` GET parameter directly into HTML via `innerHTML` and into link `href` attributes. A malicious `src` value like `foo"><img src=x onerror=alert(1)>` would execute JavaScript.
+
+**Vulnerabilities mitigated:** CVE-2024-29191, GHSL-2023-205 — DOM-based Cross-Site Scripting (XSS).
+
+---
+
+## Recommended Secure Deployment
+
+For production use, create a `go2rtc.yaml` based on `go2rtc.yaml.example` with at minimum:
+
+```yaml
+api:
+  listen: "127.0.0.1:1984"
+  username: admin
+  password: <strong-password>
+  local_auth: true
+  allow_paths:
+    - /api
+    - /api/streams
+    - /api/webrtc
+    - /api/frame.jpeg
+
+app:
+  modules:
+    - api
+    - rtsp
+    - webrtc
+    - mjpeg
+```
+
+### Key rules
+
+1. **Never expose ports 1984, 8554, or 8555 directly to the Internet.** Use a reverse proxy (Nginx, Caddy, Traefik) with TLS and authentication.
+2. **Disable the `exec` module** unless you strictly need it. It allows arbitrary command execution.
+3. **Protect `go2rtc.yaml`** with filesystem permissions: `chmod 600 go2rtc.yaml`. It contains credentials in plaintext.
+4. **Use strong, unique passwords** for the API and for any camera credentials stored in the config.
+5. **Keep go2rtc updated.** Security fixes are released in new versions.
+
+## Known Security Considerations (upstream, not yet fixed)
+
+- **Issue #2298 (open):** `GET /api/config` exposes credentials in plaintext. **Fixed in this fork.**
+- **Issue #2276 (open):** Release v1.9.14 bundles vulnerable Go dependencies already fixed in `master`. Consider building from `master` if you need the latest dependency patches.
+
+---
+
+## References
+
+- [AlexxIT/go2rtc (original project)](https://github.com/AlexxIT/go2rtc)
+- [CVE-2024-29191](https://nvd.nist.gov/vuln/detail/CVE-2024-29191) — XSS in links.html
+- [CVE-2024-29192](https://nvd.nist.gov/vuln/detail/CVE-2024-29192) — CSRF in /api/config
+- [CVE-2024-29193](https://nvd.nist.gov/vuln/detail/CVE-2024-29193) — XSS in index.html
+- [ZDI-26-561](https://www.zerodayinitiative.com/advisories/ZDI-26-561) — Command Injection via exec: streams
+- [GHSL-2023-205/207](https://securitylab.github.com/advisories/GHSL-2023-205_GHSL-2023-207_go2rtc) — GitHub Security Lab advisories
